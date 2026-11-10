@@ -58,4 +58,8 @@ venv/
 **.pkl
 **.pickle
 **.tar.gz
+outputs/bevformer_tiny_resnet_calibration_images/*.npz
+outputs/bevformer_tiny_resnet_map/
+outputs/bevformer_tiny_resnet_onnx/
+outputs/bevformer_tiny_resnet_engine/
 **.nemo
