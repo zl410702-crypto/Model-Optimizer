@@ -10,6 +10,8 @@ struct BuilderOptions
     std::string plugin;
     std::string engine;
     uint64_t workspaceMiB{4096};
+    bool int8{true};
+    bool fp16{false};
     bool reducedTacticSources{false};
     int32_t minTimingIterations{-1};
     int32_t avgTimingIterations{-1};
@@ -27,6 +29,8 @@ inline BuilderOptions parseBuilderOptions(int argc, char** argv)
     {
         std::string const argument{argv[index]};
         std::string const workspacePrefix{"--workspace-mib="};
+        std::string const int8Prefix{"--int8="};
+        std::string const fp16Prefix{"--fp16="};
         std::string const tacticPrefix{"--tactic-sources="};
         std::string const minTimingPrefix{"--min-timing-iterations="};
         std::string const avgTimingPrefix{"--avg-timing-iterations="};
@@ -40,6 +44,38 @@ inline BuilderOptions parseBuilderOptions(int argc, char** argv)
                 options.workspaceMiB > 65536)
             {
                 throw std::invalid_argument("workspace MiB must be in [1,65536]");
+            }
+        }
+        else if (argument.compare(0, int8Prefix.size(), int8Prefix) == 0)
+        {
+            std::string const value = argument.substr(int8Prefix.size());
+            if (value == "on")
+            {
+                options.int8 = true;
+            }
+            else if (value == "off")
+            {
+                options.int8 = false;
+            }
+            else
+            {
+                throw std::invalid_argument("int8 must be on or off");
+            }
+        }
+        else if (argument.compare(0, fp16Prefix.size(), fp16Prefix) == 0)
+        {
+            std::string const value = argument.substr(fp16Prefix.size());
+            if (value == "on")
+            {
+                options.fp16 = true;
+            }
+            else if (value == "off")
+            {
+                options.fp16 = false;
+            }
+            else
+            {
+                throw std::invalid_argument("fp16 must be on or off");
             }
         }
         else if (argument.compare(0, tacticPrefix.size(), tacticPrefix) == 0)

@@ -23,7 +23,12 @@ def main():
     parser.add_argument('--plugin', type=Path, required=True)
     parser.add_argument('--runner', type=Path, required=True)
     parser.add_argument('--tensorrt-lib', type=Path, required=True)
-    parser.add_argument('--mode', choices=('engine', 'engine_no_tf32'), default='engine')
+    parser.add_argument('--mode',
+                        choices=('engine', 'engine_no_tf32', 'engine_fp16',
+                                 'engine_int8_fp16', 'engine_fpn_int8',
+                                 'engine_transformer_int8',
+                                 'engine_transformer_final'),
+                        default='engine')
     args = parser.parse_args()
     args.root = args.root.resolve()
     for path in (args.first_engine, args.stateful_engine, args.plugin,

@@ -90,7 +90,52 @@ Q/DQ scope, Plugin count, and static Slice axes for PC TensorRT 8.5.3.
 The TensorRT builder source is `build_resnet_int8_engine.cpp`; it requires
 TensorRT headers/libraries and the existing x86 MSDeformableAttention Plugin.
 The 81-frame Engine runner is `run_resnet_engine_map.py` and the same
-`evaluate_resnet_map.py --engine-only` computes Engine mAP/NDS. The current
-PC results and remaining alignment risk are in `RESNET_INT8_PTQ_REPORT.md`.
+`evaluate_resnet_map.py --engine-only` computes Engine mAP/NDS.
+`compare_resnet_engine_frame.py` runs one Golden frame with FP32 `prev_bev`
+through any number of stateful engines plus the ModelOpt PyTorch checkpoint
+for single-frame alignment checks. The current
+PC results and the concluded TF32 experiment are in `RESNET_INT8_PTQ_REPORT.md`.
 ONNX Runtime cannot execute the custom Attention nodes without its own
 registered operator implementation.
+
+## PC performance bench
+
+`strip_resnet_qdq.py` builds the FP32 twin of a prepared INT8 ONNX by
+removing its 106 Q/DQ pairs. `build_resnet_int8_engine` accepts `--int8=off`
+for that twin; TF32 stays disabled in both modes so engine timing differs
+only by quantization. `bench_engine.cpp` loads an engine, dumps the engine
+inspector layer list, and measures per-layer (IProfiler) plus clean
+end-to-end latency. `analyze_resnet_bench.py` pairs backbone convs across
+the two engines and reports per-conv speedups and bottleneck shares.
+
+```bash
+/data/conda_envs/modelopt041/bin/python -m examples.bevformer_tiny.strip_resnet_qdq \
+  outputs/bevformer_tiny_resnet_onnx/bevformer_tiny_resnet_int8_stateful_static_sca_trt853_folded.onnx \
+  outputs/bevformer_tiny_resnet_onnx/bevformer_tiny_resnet_fp32_stateful_static_sca_trt853.onnx
+outputs/bevformer_tiny_resnet_engine/build/build_resnet_int8_engine \
+  outputs/bevformer_tiny_resnet_onnx/bevformer_tiny_resnet_fp32_stateful_static_sca_trt853.onnx \
+  libms_deformable_attention_plugin.so \
+  outputs/bevformer_tiny_resnet_engine/bevformer_tiny_resnet_fp32_stateful_pc853.engine --int8=off
+outputs/bevformer_tiny_resnet_engine/build/bench_engine \
+  outputs/bevformer_tiny_resnet_engine/bevformer_tiny_resnet_int8_stateful_pc853_notf32.engine \
+  libms_deformable_attention_plugin.so \
+  --input-dir=outputs/bevformer_tiny_resnet_map/predictions/engine_no_tf32/frame_0001 \
+  --layer-info=outputs/bevformer_tiny_resnet_engine/bench/int8_stateful_layers.txt \
+  --json=outputs/bevformer_tiny_resnet_engine/bench/int8_stateful.json
+/data/conda_envs/modelopt041/bin/python -m examples.bevformer_tiny.analyze_resnet_bench \
+  --bench-dir outputs/bevformer_tiny_resnet_engine/bench
+```
+
+Measured PC results and remaining limits are in `RESNET_INT8_PTQ_REPORT.md`.
+
+## Orin bring-up
+
+Engines are GPU-architecture specific: rebuild both INT8 engines and both
+FP32 twins on Orin from the same four prepared ONNX files with the same
+builder sources and a freshly compiled aarch64
+`libms_deformable_attention_plugin.so` (`BUILD.pony`). Compile
+`build_resnet_int8_engine.cpp` and `bench_engine.cpp` against the Orin
+TensorRT headers; both are written against the TRT 8.5 API. The parser must
+accept opset 16 `GridSample`: TensorRT 8.5.x (JetPack 5.1.2+) matches the PC
+flow, while the 8.4.12.5 toolchain referenced by `BUILD.pony` may reject the
+stateful graph and should be checked before planning around it.

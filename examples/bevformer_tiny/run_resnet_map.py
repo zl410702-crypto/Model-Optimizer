@@ -13,7 +13,9 @@ from modelopt.torch.quantization.nn import TensorQuantizer
 from .inference_only.detection import decode_detections
 from .inference_only.model import BEVFormerTiny
 from .run_fp32 import DEFAULT_CHECKPOINT, REPO, file_sha256
+from .run_resnet_fpn_ptq import resnet_fpn_conv_names
 from .run_resnet_ptq import resnet_conv_names
+from .run_transformer_ptq import transformer_linear_names
 
 
 def main():
@@ -23,11 +25,22 @@ def main():
     parser.add_argument('--output', type=Path,
                         default=REPO / 'outputs/bevformer_tiny_resnet_map/predictions')
     parser.add_argument('--checkpoint', type=Path, default=DEFAULT_CHECKPOINT)
-    parser.add_argument('--ptq', type=Path,
-                        default=REPO / 'outputs/bevformer_tiny_resnet_int8/modelopt_resnet_int8.pth')
+    parser.add_argument('--scope', choices=('resnet', 'resnet_fpn', 'transformer',
+                                             'transformer_final'),
+                        default='resnet')
+    parser.add_argument('--ptq', type=Path, default=None)
     args = parser.parse_args()
-    if args.output.exists():
-        raise FileExistsError(args.output)
+    if args.ptq is None:
+        args.ptq = {
+            'resnet': REPO / 'outputs/bevformer_tiny_resnet_int8/modelopt_resnet_int8.pth',
+            'resnet_fpn': REPO / 'outputs/bevformer_tiny_resnet_fpn_int8/modelopt_resnet_fpn_int8.pth',
+            'transformer': REPO / 'outputs/bevformer_tiny_transformer_int8/modelopt_transformer_int8.pth',
+            'transformer_final': REPO / 'outputs/bevformer_tiny_transformer_final_int8/modelopt_transformer_pt_int8.pth',
+        }[args.scope]
+    quantized_mode = {'resnet': 'resnet_int8',
+                      'resnet_fpn': 'resnet_fpn_int8',
+                      'transformer': 'transformer_int8',
+                      'transformer_final': 'transformer_final_int8'}[args.scope]
     manifest = json.loads((args.inputs / 'manifest.json').read_text())
     if manifest['count'] != 81 or manifest['scenes'] != 2:
         raise ValueError('Expected nuScenes-mini val: 81 frames, two scenes')
@@ -40,17 +53,27 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
-    args.output.mkdir(parents=True)
-    state = torch.load(args.checkpoint, map_location='cpu', weights_only=False)['state_dict']
-    for mode in ('fp32', 'resnet_int8'):
+    args.output.mkdir(parents=True, exist_ok=True)
+    modes = ('fp32', quantized_mode) if args.scope == 'resnet' else (quantized_mode,)
+    state = (torch.load(args.checkpoint, map_location='cpu', weights_only=False)['state_dict']
+             if args.scope == 'resnet' else None)
+    for mode in modes:
         model = BEVFormerTiny()
         if mode == 'fp32':
             model.load_state_dict(state, strict=True)
         else:
             model = mto.restore(model, args.ptq)
+            conv_names = (resnet_conv_names(model) if args.scope == 'resnet'
+                          else resnet_fpn_conv_names(model))
+            if args.scope == 'transformer':
+                conv_names = conv_names + transformer_linear_names(model)
+            elif args.scope == 'transformer_final':
+                conv_names = conv_names + [name for name in
+                                           transformer_linear_names(model)
+                                           if 'ffn' not in name]
             enabled = {name for name, module in model.named_modules()
                        if isinstance(module, TensorQuantizer) and module.is_enabled}
-            expected = {name + '.' + suffix for name in resnet_conv_names(model)
+            expected = {name + '.' + suffix for name in conv_names
                         for suffix in ('input_quantizer', 'weight_quantizer')}
             if enabled != expected:
                 raise ValueError('Quantizer scope mismatch')
@@ -58,6 +81,8 @@ def main():
         previous_scene = None
         prev_bev = None
         destination = args.output / mode
+        if destination.exists():
+            raise FileExistsError(destination)
         destination.mkdir()
         with torch.no_grad(), torch.amp.autocast('cuda', enabled=False):
             for record in manifest['frames']:
@@ -88,8 +113,15 @@ def main():
                   'fp32_checkpoint_sha256': report['checkpoint_sha256'],
                   'ptq_checkpoint_sha256': report['modelopt_checkpoint_sha256'],
                   'tf32': False, 'autocast': False,
-                  'quantization': 'ModelOpt fake quant, ResNet Conv only'}
-    (args.output / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
+                  'quantization': {'resnet': 'ModelOpt fake quant, ResNet Conv only',
+                                   'resnet_fpn': 'ModelOpt fake quant, ResNet+FPN Conv only',
+                                   'transformer': 'ModelOpt fake quant, ResNet+FPN Conv + '
+                                                  'transformer Linear (selective)',
+                                   'transformer_final': 'ModelOpt fake quant, ResNet+FPN Conv + '
+                                                        '27 transformer Linears (FFN excluded '
+                                                        'for TRT 8.5)'}[args.scope]}
+    (args.output / quantized_mode / 'provenance.json').write_text(
+        json.dumps(provenance, indent=2) + '\n')
 
 
 if __name__ == '__main__':

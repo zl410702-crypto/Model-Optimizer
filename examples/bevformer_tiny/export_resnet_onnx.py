@@ -91,6 +91,10 @@ def main():
                         default=REPO / 'outputs/bevformer_tiny_resnet_onnx/bevformer_tiny_resnet_int8_stateful.onnx')
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
     parser.add_argument('--first-frame', action='store_true')
+    parser.add_argument('--qdq-count', type=int, default=106,
+                        help='expected QuantizeLinear/DequantizeLinear pairs')
+    parser.add_argument('--qdq-scope', default='img_backbone',
+                        help='comma-separated module prefixes all Q/DQ must live under')
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -144,10 +148,15 @@ def main():
         raise RuntimeError('Custom Attention input contract mismatch')
     qdq = [node for node in graph.graph.node
            if node.op_type in ('QuantizeLinear', 'DequantizeLinear')]
-    if counts[('', 'QuantizeLinear')] != 106 or counts[('', 'DequantizeLinear')] != 106:
-        raise RuntimeError('Expected exactly 106 Q/DQ pairs for ResNet Conv')
-    if any('/img_backbone/' not in node.name for node in qdq):
-        raise RuntimeError('Q/DQ found outside ResNet backbone')
+    if (counts[('', 'QuantizeLinear')] != args.qdq_count
+            or counts[('', 'DequantizeLinear')] != args.qdq_count):
+        raise RuntimeError('Expected exactly {} Q/DQ pairs; found {}/{}'.format(
+            args.qdq_count, counts[('', 'QuantizeLinear')],
+            counts[('', 'DequantizeLinear')]))
+    scopes = tuple('/{}/'.format(prefix.replace('.', '/'))
+                   for prefix in args.qdq_scope.split(','))
+    if any(not any(scope in node.name for scope in scopes) for node in qdq):
+        raise RuntimeError('Q/DQ found outside {}'.format(args.qdq_scope))
     if [x.name for x in graph.graph.input] != input_names:
         raise RuntimeError('Unexpected ONNX inputs')
     audit = {'model': str(args.output), 'model_sha256': file_sha256(args.output),

@@ -128,11 +128,22 @@ int main(int argc, char** argv)
         std::cerr << "failed to create builder config\n";
         return 1;
     }
-    // Explicit Q/DQ in the ONNX determines quantized layers. Keep all
-    // unquantized layers in FP32 and leave TF32 disabled.
-    config->setFlag(nvinfer1::BuilderFlag::kINT8);
+    // Explicit Q/DQ in the ONNX determines quantized layers when INT8 is on.
+    // Keep all unquantized layers in FP32 and leave TF32 disabled in both
+    // modes so FP32 vs INT8 timing differs only by quantization.
+    if (options.int8)
+    {
+        config->setFlag(nvinfer1::BuilderFlag::kINT8);
+    }
+    if (options.fp16)
+    {
+        config->setFlag(nvinfer1::BuilderFlag::kFP16);
+    }
     config->clearFlag(nvinfer1::BuilderFlag::kTF32);
-    std::cout << "INT8 flag: " << config->getFlag(nvinfer1::BuilderFlag::kINT8)
+    std::cout << "Precision: "
+              << (options.int8 ? "INT8(Q/DQ)" : (options.fp16 ? "FP16" : "FP32"))
+              << " INT8 flag: " << config->getFlag(nvinfer1::BuilderFlag::kINT8)
+              << " FP16 flag: " << config->getFlag(nvinfer1::BuilderFlag::kFP16)
               << " TF32 flag: " << config->getFlag(nvinfer1::BuilderFlag::kTF32)
               << '\n';
     config->setMaxWorkspaceSize(options.workspaceMiB << 20);
@@ -177,7 +188,7 @@ int main(int argc, char** argv)
         builder->buildSerializedNetwork(*network, *config)};
     if (serialized == nullptr)
     {
-        std::cerr << "INT8 Q/DQ engine build failed\n";
+        std::cerr << "engine build failed\n";
         return 1;
     }
     if (!save(options.engine, *serialized))
@@ -185,7 +196,7 @@ int main(int argc, char** argv)
         std::cerr << "failed to save engine: " << options.engine << '\n';
         return 1;
     }
-    std::cout << "INT8 Q/DQ engine: PASS\nSize: " << serialized->size() << '\n';
+    std::cout << "Engine: PASS\nSize: " << serialized->size() << '\n';
     // Keep the shared object loaded until all TensorRT objects are destroyed.
     return 0;
 }
