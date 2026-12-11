@@ -40,7 +40,8 @@ def main():
     previous_summary = args.root / 'metrics_comparison.json'
     summary = json.loads(previous_summary.read_text()) if previous_summary.exists() else {}
     modes = [mode for mode in ('fp32', 'resnet_int8', 'resnet_fpn_int8',
-                               'transformer_int8', 'transformer_final_int8')
+                               'transformer_int8', 'transformer_final_int8',
+                               'transformer_proj_int8')
              if not args.engine_only and mode not in summary
              and (args.root / 'predictions' / mode).exists()]
     if (args.root / 'predictions/engine/provenance.json').exists() and (
@@ -129,6 +130,11 @@ def main():
             key: summary['transformer_final_int8'][key] - value
             for key, value in summary['fp32'].items()
             if key in summary['transformer_final_int8']}
+    if 'transformer_proj_int8' in summary:
+        summary['delta_transformer_proj_int8_minus_fp32'] = {
+            key: summary['transformer_proj_int8'][key] - value
+            for key, value in summary['fp32'].items()
+            if key in summary['transformer_proj_int8']}
     if 'engine_transformer_final' in summary:
         summary['delta_engine_transformer_final_minus_fp32'] = {
             key: summary['engine_transformer_final'][key] - value

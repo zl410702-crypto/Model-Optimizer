@@ -1,15 +1,16 @@
 """ModelOpt 0.41.0 INT8 PTQ for BEVFormer-tiny image encoder + Transformer Linears.
 
-Third-stage expansion: keeps the 55 backbone/neck Conv quantizers and enables
-input+weight quantizers for every nn.Linear under pts_bbox_head.transformer
-EXCEPT ``sampling_offsets`` and ``attention_weights`` (tiny GEMMs whose outputs
-feed the MSDeformableAttention plugin sampling parameters directly). The 12
-plugin cores, LayerNorm, softmax, residual adds, and the cls/reg head stay
-floating point. Calibration runs the FULL stateful model on the 128
-calibration frames with feedback prev_bev, reset at scene boundaries.
+Transformer PTQ scopes for BEVFormer-tiny. The ``final_ffn_wo`` probe keeps the
+55 backbone/neck Conv quantizers and 27 non-FFN transformer Linear input+weight
+quantizers, then enables weight-only quantization for the 18 FFN Linears. The
+12 plugin cores, LayerNorm, softmax, residual adds, and cls/reg head stay
+floating point. Calibration supports max/MSE scaling and 16/32/64/128 frames
+sampled evenly across eight scenes. Stateful prev_bev feedback resets at scene
+boundaries.
 """
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import json
 from pathlib import Path
@@ -44,6 +45,23 @@ def transformer_linear_names(model):
     return names
 
 
+def select_calibration_frames(frames, count, scene_count):
+    """Select equal-length contiguous prefixes from every calibration scene."""
+    if count % scene_count:
+        raise ValueError('Calibration count must be divisible by scene count')
+    by_scene = OrderedDict()
+    for record in frames:
+        by_scene.setdefault(record['scene_token'], []).append(record)
+    if len(by_scene) != scene_count:
+        raise ValueError('Expected {} calibration scenes, found {}'.format(
+            scene_count, len(by_scene)))
+    per_scene = count // scene_count
+    if any(len(records) < per_scene for records in by_scene.values()):
+        raise ValueError('Insufficient frames in at least one calibration scene')
+    return [record for records in by_scene.values()
+            for record in records[:per_scene]]
+
+
 def load_full_inputs(directory, record):
     with np.load(directory / record['file'], allow_pickle=False) as payload:
         arrays = {key: np.ascontiguousarray(payload[key])
@@ -62,16 +80,25 @@ def load_full_inputs(directory, record):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--calibration', type=Path, default=DEFAULT_CALIBRATION_FULL)
+    parser.add_argument('--calibration-count', type=int, choices=(16, 32, 64, 128),
+                        default=128,
+                        help='frames sampled evenly across all eight scenes')
+    parser.add_argument('--calibration-algorithm', choices=('max', 'mse'),
+                        default='max')
     parser.add_argument('--reference', type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument('--checkpoint', type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument('--output', type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument('--linear-filter',
                         choices=('all', 'can_bus', 'value_proj', 'output_proj',
-                                 'ffn', 'ffn_enc', 'ffn_wo', 'final'),
+                                 'attention_proj', 'ffn', 'ffn_enc', 'ffn_wo', 'final',
+                                 'final_ffn_wo'),
                         default='all',
                         help='diagnostic subset of the transformer Linears; '
-                             'final = all except FFN (TRT 8.5 FFN activation '
-                             'quantization bug)')
+                             'final = all except FFN; final_ffn_wo = final '
+                             'plus FFN weight-only (no FFN activation quantizers)')
+    parser.add_argument('--skip-evaluation', action='store_true',
+                        help='skip the full reference/feedback evaluation after '
+                             'calibration; use for an initial engine coverage probe')
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError('Refusing to overwrite existing PTQ output: {}'.format(args.output))
@@ -92,6 +119,8 @@ def main():
     validation_scenes = set(manifest['held_out_validation_scene'])
     if any(record['scene_token'] in validation_scenes for record in manifest['frames']):
         raise ValueError('Calibration and validation Scene overlap')
+    calibration_frames = select_calibration_frames(
+        manifest['frames'], args.calibration_count, manifest['scene_count'])
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -119,6 +148,12 @@ def main():
         if len(linear_names) != 12:
             raise RuntimeError('Expected 12 output_proj Linears; found {}'.format(
                 len(linear_names)))
+    elif args.linear_filter == 'attention_proj':
+        linear_names = [name for name in linear_names
+                        if name.endswith(('value_proj', 'output_proj'))]
+        if len(linear_names) != 24:
+            raise RuntimeError('Expected 24 value/output projection Linears; found {}'.format(
+                len(linear_names)))
     elif args.linear_filter == 'ffn':
         linear_names = [name for name in linear_names if 'ffn' in name]
         if len(linear_names) != 18:
@@ -135,11 +170,18 @@ def main():
         if len(linear_names) != 18:
             raise RuntimeError('Expected 18 FFN Linears; found {}'.format(
                 len(linear_names)))
-    elif args.linear_filter == 'final':
+    elif args.linear_filter in ('final', 'final_ffn_wo'):
         linear_names = [name for name in linear_names if 'ffn' not in name]
         if len(linear_names) != 27:
             raise RuntimeError('Expected 27 non-FFN Linears; found {}'.format(
                 len(linear_names)))
+        if args.linear_filter == 'final_ffn_wo':
+            ffn_names = [name for name in transformer_linear_names(model)
+                         if 'ffn' in name]
+            if len(ffn_names) != 18:
+                raise RuntimeError('Expected 18 FFN Linears; found {}'.format(
+                    len(ffn_names)))
+            linear_names.extend(ffn_names)
     names = conv_names + linear_names
     config = quantization_config(names)
     # TensorRT 8.5 explicit quantization mishandles per-channel weight scales
@@ -147,27 +189,34 @@ def main():
     # quantize per-tensor. Conv weights keep per-output-channel.
     for name in linear_names:
         config['quant_cfg'][name + '.weight_quantizer']['axis'] = None
-    if args.linear_filter == 'ffn_wo':
+    if args.linear_filter in ('ffn_wo', 'final_ffn_wo'):
         # Weight-only FFN diagnostic: drop the FFN activation quantizers so
         # only their weights quantize.
-        names = conv_names
-        config = quantization_config(names)
-        for name in linear_names:
+        weight_only_names = [name for name in linear_names if 'ffn' in name]
+        if args.linear_filter == 'ffn_wo':
+            names = conv_names
+            config = quantization_config(names)
+        for name in weight_only_names:
+            config['quant_cfg'][name + '.input_quantizer'] = {'enable': False}
             config['quant_cfg'][name + '.weight_quantizer'] = {
                 'enable': True, 'num_bits': 8, 'axis': None}
-    if args.linear_filter == 'ffn_wo':
+    if args.linear_filter in ('ffn_wo', 'final_ffn_wo'):
         expected = ({name + '.' + suffix for name in conv_names
                      for suffix in ('input_quantizer', 'weight_quantizer')}
+                    | {name + '.' + suffix for name in linear_names
+                       if 'ffn' not in name
+                       for suffix in ('input_quantizer', 'weight_quantizer')}
                     | {name + '.weight_quantizer' for name in linear_names})
     else:
         expected = {name + '.' + suffix for name in names
                     for suffix in ('input_quantizer', 'weight_quantizer')}
+    config['algorithm'] = args.calibration_algorithm
 
     def forward_loop(quantized_model):
         with torch.no_grad(), torch.amp.autocast('cuda', enabled=False):
             previous_scene = None
             previous_bev = None
-            for index, record in enumerate(manifest['frames']):
+            for index, record in enumerate(calibration_frames):
                 images, can_bus, lidar2img, shift = load_full_inputs(args.calibration, record)
                 if record['scene_token'] != previous_scene:
                     previous_scene = record['scene_token']
@@ -175,8 +224,9 @@ def main():
                 result = quantized_model(images, can_bus, lidar2img, images.shape[-2:],
                                          prev_bev=previous_bev, shift=shift)
                 previous_bev = result['bev_embed'].detach()
-                if (index + 1) % 16 == 0:
-                    print('Calibrated {}/128'.format(index + 1), flush=True)
+                if (index + 1) % 16 == 0 or index + 1 == len(calibration_frames):
+                    print('Calibrated {}/{}'.format(
+                        index + 1, len(calibration_frames)), flush=True)
 
     model = mtq.quantize(model, config, forward_loop)
     enabled = {name: module for name, module in model.named_modules()
@@ -189,7 +239,7 @@ def main():
             raise RuntimeError('Invalid calibrated amax: {}'.format(name))
     print('Conv:', len(conv_names), 'Linear:', len(linear_names),
           'enabled quantizers:', len(enabled), flush=True)
-    results = {
+    results = {} if args.skip_evaluation else {
         mode: evaluate(model, args.reference, settings, mode)
         for mode in ('reference', 'feedback')
     }
@@ -202,14 +252,26 @@ def main():
                  'nn.MultiheadAttention-internal .attn.* Linears, whose fused '
                  'fast path bypasses module calls and cannot calibrate); '
                  'Linear weights per-tensor for TensorRT 8.5 MatMul compatibility',
+        'linear_filter': args.linear_filter,
+        'ffn_quantization': ('weight-only INT8; activation quantizers disabled'
+                             if args.linear_filter in ('ffn_wo', 'final_ffn_wo')
+                             else 'input + weight INT8'
+                             if args.linear_filter in ('ffn', 'ffn_enc')
+                             else 'not enabled' if args.linear_filter == 'final'
+                             else 'see configured linear scope'),
         'modelopt': modelopt.__version__,
         'torch': torch.__version__, 'cuda_runtime': torch.version.cuda,
         'gpu': torch.cuda.get_device_name(0),
         'simulation': 'ModelOpt fake quant; not TensorRT INT8 kernel execution',
-        'calibration_algorithm': 'max', 'calibration_count': manifest['count'],
+        'calibration_algorithm': args.calibration_algorithm,
+        'calibration_count': len(calibration_frames),
+        'calibration_manifest_count': manifest['count'],
+        'calibration_scene_sampling': 'equal contiguous prefix from each scene',
+        'calibration_algorithm_config': config['algorithm'],
         'calibration_scene_count': manifest['scene_count'],
         'calibration_manifest': str(args.calibration / 'manifest.json'),
-        'calibration_forward': 'full stateful model, feedback prev_bev, scene reset',
+        'calibration_forward': 'stateful model, feedback prev_bev, scene reset',
+        'evaluation_skipped': args.skip_evaluation,
         'reference': str(args.reference), 'checkpoint_sha256': settings['checkpoint_sha256'],
         'conv_modules': conv_names, 'linear_modules': linear_names,
         'enabled_quantizers': sorted(enabled),

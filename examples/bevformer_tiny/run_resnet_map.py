@@ -26,7 +26,7 @@ def main():
                         default=REPO / 'outputs/bevformer_tiny_resnet_map/predictions')
     parser.add_argument('--checkpoint', type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument('--scope', choices=('resnet', 'resnet_fpn', 'transformer',
-                                             'transformer_final'),
+                                             'transformer_final', 'transformer_proj'),
                         default='resnet')
     parser.add_argument('--ptq', type=Path, default=None)
     args = parser.parse_args()
@@ -36,11 +36,13 @@ def main():
             'resnet_fpn': REPO / 'outputs/bevformer_tiny_resnet_fpn_int8/modelopt_resnet_fpn_int8.pth',
             'transformer': REPO / 'outputs/bevformer_tiny_transformer_int8/modelopt_transformer_int8.pth',
             'transformer_final': REPO / 'outputs/bevformer_tiny_transformer_final_int8/modelopt_transformer_pt_int8.pth',
+            'transformer_proj': REPO / 'outputs/bevformer_tiny_transformer_attention_proj_int8/modelopt_transformer_pt_int8.pth',
         }[args.scope]
     quantized_mode = {'resnet': 'resnet_int8',
                       'resnet_fpn': 'resnet_fpn_int8',
                       'transformer': 'transformer_int8',
-                      'transformer_final': 'transformer_final_int8'}[args.scope]
+                      'transformer_final': 'transformer_final_int8',
+                      'transformer_proj': 'transformer_proj_int8'}[args.scope]
     manifest = json.loads((args.inputs / 'manifest.json').read_text())
     if manifest['count'] != 81 or manifest['scenes'] != 2:
         raise ValueError('Expected nuScenes-mini val: 81 frames, two scenes')
@@ -71,6 +73,10 @@ def main():
                 conv_names = conv_names + [name for name in
                                            transformer_linear_names(model)
                                            if 'ffn' not in name]
+            elif args.scope == 'transformer_proj':
+                conv_names = conv_names + [name for name in
+                                           transformer_linear_names(model)
+                                           if name.endswith(('value_proj', 'output_proj'))]
             enabled = {name for name, module in model.named_modules()
                        if isinstance(module, TensorQuantizer) and module.is_enabled}
             expected = {name + '.' + suffix for name in conv_names
@@ -119,7 +125,9 @@ def main():
                                                   'transformer Linear (selective)',
                                    'transformer_final': 'ModelOpt fake quant, ResNet+FPN Conv + '
                                                         '27 transformer Linears (FFN excluded '
-                                                        'for TRT 8.5)'}[args.scope]}
+                                                        'for TRT 8.5)',
+                                   'transformer_proj': 'ModelOpt fake quant, ResNet+FPN Conv + '
+                                                       '24 attention value/output projection Linears'}[args.scope]}
     (args.output / quantized_mode / 'provenance.json').write_text(
         json.dumps(provenance, indent=2) + '\n')
 
